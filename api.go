@@ -19,6 +19,7 @@ type punchEvent struct {
 const maxRequestBodyBytes = 4 << 10
 
 var connectResponseTimeout = 10 * time.Second
+var connectResponseDelay = time.Duration(0)
 
 func limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +327,8 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 	waitStart := time.Now()
 	timer := time.NewTimer(connectResponseTimeout)
 	defer timer.Stop()
+	freshResponse := false
+	var responseWait time.Duration
 	select {
 	case payload, ok := <-respCh:
 		if !ok {
@@ -334,12 +337,12 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, errRealmNotFound, "realm not registered")
 			return
 		}
+		freshResponse = true
 		if len(payload.addresses) > 0 {
 			serverAddrs = payload.addresses
 			debugf("connect fresh addresses realm=%s session=%s addresses=%d remote=%s", id, sess.id, len(serverAddrs), remote)
 		}
-		s.metrics.observeConnect(time.Since(waitStart))
-		s.metrics.connectOutcome("delivered")
+		responseWait = time.Since(waitStart)
 	case <-timer.C:
 		debugf("connect response timed out realm=%s session=%s remote=%s", id, sess.id, remote)
 		s.metrics.connectOutcome("timeout")
@@ -354,6 +357,28 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Give the Hysteria server time to start punching before the client
+	// receives fresh addresses and starts its own punch loop. Do not delay
+	// the cached-address fallback after a timeout.
+	if freshResponse && connectResponseDelay > 0 {
+		timer := time.NewTimer(connectResponseDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-sess.done:
+			debugf("connect canceled realm=%s session=%s remote=%s", id, sess.id, remote)
+			s.metrics.connectOutcome("canceled")
+			writeErr(w, http.StatusNotFound, errRealmNotFound, "realm not registered")
+			return
+		case <-r.Context().Done():
+			s.metrics.connectOutcome("client_gave_up")
+			return
+		}
+	}
+	if freshResponse {
+		s.metrics.observeConnect(responseWait)
+		s.metrics.connectOutcome("delivered")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"addresses": serverAddrs,
 		"nonce":     req.Nonce,

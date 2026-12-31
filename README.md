@@ -56,8 +56,9 @@ If `HYSTERIA_REALM_CERT` and `HYSTERIA_REALM_KEY` are unset, the server runs ove
 | `HYSTERIA_REALM_TRUSTED_PROXY_HEADER` | _(none)_                           | Header to read the real client IP from when behind a reverse proxy or CDN (e.g. `X-Forwarded-For`, `CF-Connecting-IP`). Empty means use the connecting socket address. |
 | `HYSTERIA_REALM_NAME_PATTERN`         | `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` | Regex realm names must match.                                                                                                                                          |
 | `HYSTERIA_REALM_METRICS_LISTEN`       | _(none)_                           | Address to expose Prometheus metrics on (e.g. `:9090`). Empty disables metrics.                                                                                        |
+| `HYSTERIA_REALM_CONNECT_DELAY`        | `0`                                | Delay before returning a connect response, giving the realm server time to start UDP punching (e.g. `250ms`).                                                          |
 
-CLI flags with the same meaning are available: `--listen`, `--token`, `--cert`, `--key`, `--debug`, `--max-realms`, `--max-realms-per-ip`, `--trusted-proxy-header`, `--realm-name-pattern`, and `--metrics-listen`. Flags override environment variables.
+CLI flags with the same meaning are available: `--listen`, `--token`, `--cert`, `--key`, `--debug`, `--max-realms`, `--max-realms-per-ip`, `--trusted-proxy-header`, `--realm-name-pattern`, `--metrics-listen`, and `--connect-delay`. Flags override environment variables.
 
 When `HYSTERIA_REALM_TRUSTED_PROXY_HEADER` is set, the server takes the leftmost comma-separated value of that header as the client IP, falling back to the socket address if the header is missing or unparseable. Only enable this when the server is actually behind a trusted proxy that strips/sets the header — otherwise clients can spoof their IP and bypass the per-IP limit.
 

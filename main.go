@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +23,7 @@ type config struct {
 	TrustedProxyHeader string
 	RealmNamePattern   string
 	MetricsListen      string
+	ConnectDelay       time.Duration
 }
 
 var (
@@ -45,6 +47,7 @@ func main() {
 		log.Fatal("HYSTERIA_REALM_TOKEN is required")
 	}
 	debugLogs = cfg.Debug
+	connectResponseDelay = cfg.ConnectDelay
 
 	pat, err := regexp.Compile(cfg.RealmNamePattern)
 	if err != nil {
@@ -81,6 +84,7 @@ func main() {
 }
 
 func parseConfig(args []string) (config, error) {
+	connectDelay, connectDelayErr := getenvDuration("HYSTERIA_REALM_CONNECT_DELAY", 0)
 	cfg := config{
 		Listen:             getenv("HYSTERIA_REALM_LISTEN", ":8443"),
 		Token:              getenv("HYSTERIA_REALM_TOKEN", ""),
@@ -92,6 +96,7 @@ func parseConfig(args []string) (config, error) {
 		TrustedProxyHeader: getenv("HYSTERIA_REALM_TRUSTED_PROXY_HEADER", ""),
 		RealmNamePattern:   getenv("HYSTERIA_REALM_NAME_PATTERN", defaultRealmNamePattern),
 		MetricsListen:      getenv("HYSTERIA_REALM_METRICS_LISTEN", ""),
+		ConnectDelay:       connectDelay,
 	}
 	fs := pflag.NewFlagSet("hysteria-realm-server", pflag.ContinueOnError)
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "address to listen on")
@@ -104,8 +109,23 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.TrustedProxyHeader, "trusted-proxy-header", cfg.TrustedProxyHeader, "header to read real client IP from (e.g. X-Forwarded-For)")
 	fs.StringVar(&cfg.RealmNamePattern, "realm-name-pattern", cfg.RealmNamePattern, "regex realm names must match")
 	fs.StringVar(&cfg.MetricsListen, "metrics-listen", cfg.MetricsListen, "address to expose Prometheus metrics on (empty = disabled)")
+	fs.DurationVar(&cfg.ConnectDelay, "connect-delay", cfg.ConnectDelay, "delay before returning connect responses")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
+	}
+	if connectDelayErr != nil {
+		overridden := false
+		fs.Visit(func(f *pflag.Flag) {
+			if f.Name == "connect-delay" {
+				overridden = true
+			}
+		})
+		if !overridden {
+			return config{}, connectDelayErr
+		}
+	}
+	if cfg.ConnectDelay < 0 {
+		return config{}, fmt.Errorf("connect delay must be non-negative")
 	}
 	return cfg, nil
 }
@@ -139,4 +159,16 @@ func getenvBool(k string, def bool) bool {
 		return def
 	}
 	return b
+}
+
+func getenvDuration(k string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(k)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s value %q: %w", k, v, err)
+	}
+	return d, nil
 }

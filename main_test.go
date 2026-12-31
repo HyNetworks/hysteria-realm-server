@@ -26,7 +26,66 @@ func TestMain(m *testing.M) {
 	// (i.e. exercise the fallback path) finish quickly. The new tests that
 	// explicitly exercise the wait/respond path override this further.
 	connectResponseTimeout = 100 * time.Millisecond
+	connectResponseDelay = 0
 	os.Exit(m.Run())
+}
+
+func TestParseConfigConnectDelay(t *testing.T) {
+	t.Run("default disabled", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "")
+		cfg, err := parseConfig(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ConnectDelay != 0 {
+			t.Fatalf("ConnectDelay = %v, want 0", cfg.ConnectDelay)
+		}
+	})
+	t.Run("environment duration", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "250ms")
+		cfg, err := parseConfig(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ConnectDelay != 250*time.Millisecond {
+			t.Fatalf("ConnectDelay = %v, want 250ms", cfg.ConnectDelay)
+		}
+	})
+	t.Run("invalid duration fails startup", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "not-a-duration")
+		if _, err := parseConfig(nil); err == nil {
+			t.Fatal("parseConfig accepted invalid HYSTERIA_REALM_CONNECT_DELAY")
+		}
+	})
+	t.Run("negative duration fails startup", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "-1ms")
+		if _, err := parseConfig(nil); err == nil {
+			t.Fatal("parseConfig accepted negative HYSTERIA_REALM_CONNECT_DELAY")
+		}
+		if _, err := parseConfig([]string{"--connect-delay", "-1ms"}); err == nil {
+			t.Fatal("parseConfig accepted negative --connect-delay")
+		}
+	})
+	t.Run("flag override", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "250ms")
+		cfg, err := parseConfig([]string{"--connect-delay", "500ms"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ConnectDelay != 500*time.Millisecond {
+			t.Fatalf("ConnectDelay = %v, want 500ms", cfg.ConnectDelay)
+		}
+	})
+	t.Run("flag overrides invalid environment", func(t *testing.T) {
+		t.Setenv("HYSTERIA_REALM_CONNECT_DELAY", "not-a-duration")
+		cfg, err := parseConfig([]string{"--connect-delay", "250ms"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ConnectDelay != 250*time.Millisecond {
+			t.Fatalf("ConnectDelay = %v, want 250ms", cfg.ConnectDelay)
+		}
+	})
 }
 
 func TestConnectForwardsPunchMetadata(t *testing.T) {
@@ -341,9 +400,162 @@ func TestConnectWaitsForResponse(t *testing.T) {
 	}
 }
 
+func TestConnectResponseDelayAllowsPunchStartup(t *testing.T) {
+	realmToken = testRealmToken
+	s := newServer(serverConfig{})
+
+	oldDelay := connectResponseDelay
+	connectResponseDelay = 80 * time.Millisecond
+	t.Cleanup(func() { connectResponseDelay = oldDelay })
+	oldTimeout := connectResponseTimeout
+	connectResponseTimeout = 2 * time.Second
+	t.Cleanup(func() { connectResponseTimeout = oldTimeout })
+
+	registerResp := doRequest(t, s, http.MethodPost, "/v1/example", testRealmToken, map[string]any{
+		"addresses": []string{"203.0.113.10:4433"},
+	})
+	if registerResp.Code != http.StatusOK {
+		t.Fatalf("register status = %d", registerResp.Code)
+	}
+	var rb struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(registerResp.Body).Decode(&rb); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		body, _ := json.Marshal(map[string]any{"addresses": []string{"198.51.100.1:9999"}})
+		req := httptest.NewRequest(http.MethodPost, "/v1/example/connects/"+testNonce, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+rb.SessionID)
+		resp := httptest.NewRecorder()
+		s.handle(resp, req)
+		if resp.Code != http.StatusNoContent {
+			t.Errorf("connect-response status = %d, body = %s", resp.Code, resp.Body.String())
+		}
+	}()
+
+	start := time.Now()
+	connectResp := doRequest(t, s, http.MethodPost, "/v1/example/connect", testRealmToken, map[string]any{
+		"addresses": []string{"203.0.113.20:4433"},
+		"nonce":     testNonce,
+		"obfs":      testObfs,
+	})
+	elapsed := time.Since(start)
+	if connectResp.Code != http.StatusOK {
+		t.Fatalf("connect status = %d, body = %s", connectResp.Code, connectResp.Body.String())
+	}
+	if elapsed < connectResponseDelay {
+		t.Fatalf("connect returned in %v, want at least %v for punch startup", elapsed, connectResponseDelay)
+	}
+}
+
+func TestConnectSessionCloseDuringDelay(t *testing.T) {
+	realmToken = testRealmToken
+	s := newServer(serverConfig{})
+	s.metrics = newMetrics()
+
+	oldDelay := connectResponseDelay
+	connectResponseDelay = 250 * time.Millisecond
+	t.Cleanup(func() { connectResponseDelay = oldDelay })
+	oldTimeout := connectResponseTimeout
+	connectResponseTimeout = 2 * time.Second
+	t.Cleanup(func() { connectResponseTimeout = oldTimeout })
+
+	registerResp := doRequest(t, s, http.MethodPost, "/v1/example", testRealmToken, map[string]any{
+		"addresses": []string{"203.0.113.10:4433"},
+	})
+	if registerResp.Code != http.StatusOK {
+		t.Fatalf("register status = %d", registerResp.Code)
+	}
+	var rb struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(registerResp.Body).Decode(&rb); err != nil {
+		t.Fatal(err)
+	}
+
+	connectDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		connectDone <- doRequest(t, s, http.MethodPost, "/v1/example/connect", testRealmToken, map[string]any{
+			"addresses": []string{"203.0.113.20:4433"},
+			"nonce":     testNonce,
+			"obfs":      testObfs,
+		})
+	}()
+
+	// Wait until connect has registered its pending request, then post a fresh response.
+	deadline := time.Now().Add(time.Second)
+	for s.pendingConnects.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s.pendingConnects.Load() != 1 {
+		t.Fatal("connect did not register its pending request")
+	}
+	responseResp := doRequest(t, s, http.MethodPost, "/v1/example/connects/"+testNonce, rb.SessionID, map[string]any{
+		"addresses": []string{"198.51.100.1:9999"},
+	})
+	if responseResp.Code != http.StatusNoContent {
+		t.Fatalf("connect-response status = %d, body = %s", responseResp.Code, responseResp.Body.String())
+	}
+	// Ensure connect is inside the delay, then close the realm session.
+	time.Sleep(30 * time.Millisecond)
+	deregisterResp := doRequest(t, s, http.MethodDelete, "/v1/example", rb.SessionID, nil)
+	if deregisterResp.Code != http.StatusNoContent {
+		t.Fatalf("deregister status = %d, body = %s", deregisterResp.Code, deregisterResp.Body.String())
+	}
+
+	var connectResp *httptest.ResponseRecorder
+	select {
+	case connectResp = <-connectDone:
+	case <-time.After(time.Second):
+		t.Fatal("connect did not return after session close")
+	}
+	if connectResp.Code != http.StatusNotFound {
+		t.Fatalf("connect status = %d, want %d, body = %s", connectResp.Code, http.StatusNotFound, connectResp.Body.String())
+	}
+	if !strings.Contains(connectResp.Body.String(), "realm not registered") {
+		t.Fatalf("connect body = %s, want realm-not-registered error", connectResp.Body.String())
+	}
+
+	mfs, err := s.metrics.reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]float64{}
+	var deliveredHistograms uint64
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "hysteria_realm_connect_outcomes_total":
+			for _, metric := range mf.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "outcome" {
+						outcomes[label.GetValue()] += metric.Counter.GetValue()
+					}
+				}
+			}
+		case "hysteria_realm_connect_duration_seconds":
+			for _, metric := range mf.Metric {
+				deliveredHistograms += metric.Histogram.GetSampleCount()
+			}
+		}
+	}
+	if outcomes["canceled"] != 1 || outcomes["delivered"] != 0 || outcomes["session_closed"] != 0 {
+		t.Fatalf("outcomes = %#v, want exactly one canceled outcome", outcomes)
+	}
+	if deliveredHistograms != 0 {
+		t.Fatalf("connect duration histogram count = %d, want 0 for an aborted response", deliveredHistograms)
+	}
+}
+
 func TestConnectFallsBackOnTimeout(t *testing.T) {
 	realmToken = testRealmToken
 	s := newServer(serverConfig{})
+
+	oldDelay := connectResponseDelay
+	connectResponseDelay = 500 * time.Millisecond
+	t.Cleanup(func() { connectResponseDelay = oldDelay })
 
 	registered := []string{"203.0.113.10:4433"}
 	registerResp := doRequest(t, s, http.MethodPost, "/v1/example", testRealmToken, map[string]any{
@@ -367,8 +579,8 @@ func TestConnectFallsBackOnTimeout(t *testing.T) {
 	if elapsed < connectResponseTimeout {
 		t.Fatalf("returned in %v, want >= %v", elapsed, connectResponseTimeout)
 	}
-	if elapsed > connectResponseTimeout+time.Second {
-		t.Fatalf("returned in %v, well past %v", elapsed, connectResponseTimeout)
+	if elapsed > connectResponseTimeout+connectResponseDelay/2 {
+		t.Fatalf("timeout fallback returned in %v and appears to include the punch-startup delay %v", elapsed, connectResponseDelay)
 	}
 	var cb struct {
 		Addresses []string `json:"addresses"`
